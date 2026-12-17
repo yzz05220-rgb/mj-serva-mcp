@@ -10,13 +10,15 @@ import subprocess
 import time
 
 import server as base
+import recipe
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("mj-serva-windows")
 cfg = base.get_config()
 cfg.state_dir.mkdir(parents=True, exist_ok=True)
 config = Path(os.environ.get("MJ_CONFIG_FILE", base.ROOT / "config.json"))
-defaults = (json.loads(config.read_text(encoding="utf8")) if config.is_file() else {}).get(
+settings = json.loads(config.read_text(encoding="utf8")) if config.is_file() else {}
+defaults = settings.get(
     "windows_defaults", ["Styles", "Personalization"])
 ego = os.environ.get("MJ_EGO") or shutil.which("ego-browser")
 
@@ -33,8 +35,9 @@ def locked(fn):
 
 def browser(mode, **params):
     data = dict(mode=mode, url=cfg.folder_url, name=cfg.folder_name,
-                owner=cfg.owner, defaults=defaults, **params)
-    script = "const cfg=" + json.dumps(data) + ";\n" + (base.ROOT / "ego.mjs").read_text(encoding="utf8")
+                owner=cfg.owner, defaults=defaults, person=settings.get("windows_personal", {}), **params)
+    script = "const cfg=" + json.dumps(data) + ";\n" + "\n".join(
+        (base.ROOT / filename).read_text(encoding="utf8") for filename in ("composer.mjs", "ego.mjs"))
     proc = subprocess.run([ego, "nodejs"], input=script, capture_output=True,
                           encoding="utf8", errors="replace", timeout=65,
                           creationflags=subprocess.CREATE_NO_WINDOW)
@@ -51,36 +54,127 @@ def records():
 
 @mcp.tool()
 @locked
-def status() -> dict[str, object]:
+def status(inspect_settings: bool = False) -> dict[str, object]:
     """Verify sole owner and private folder, show active defaults and pending requests."""
-    state = browser("status")
+    state = browser("catalog" if inspect_settings else "status")
     return dict(folder=cfg.folder_name, owner=cfg.owner, private=True,
+                personal=settings.get("windows_personal"), default_moodboard=settings.get("windows_board"),
                 visible_jobs=list(state.pop("jobs")), **state,
                 pending=[r["request"] for r in records() if r["status"] == "pending"])
 
 
-@mcp.tool()
-@locked
-def imagine(text: str, request_id: str, aspect: str = "4:5", submit: bool = False) -> dict[str, object]:
-    """Preflight one Midjourney image prompt using configured defaults. Set submit=true only for an authorized Relax job. Reuse request_id on retries. Then poll."""
+def run_request(text, request_id, aspect, submit, chinese, personal, moodboard, stylize,
+                raw, weights, sources=None, region=None, reframe="", upload=False):
     path = base.ledger(request_id)
-    parsed = base.parse_prompt(text, aspect)
-    digest = hashlib.sha256(parsed["line"].encode()).hexdigest()
+    editing = sources is not None
+    refs = recipe.references(sources) if editing else []
+    recipe.geometry(region, reframe)
+    plan = recipe.prepare(text, aspect, personal=personal, moodboard=moodboard, stylize=stylize,
+                          raw=raw, weights=weights, settings=settings, editing=editing)
+    plan.update(sources=refs, region=region, reframe=reframe, mode="edit" if editing else "imagine")
+    key = recipe.digest(plan)
     if path.exists():
         _, rec = base._read_ledger(request_id)
-        if rec["digest"] != digest:
-            raise ValueError("Request ID already used for different prompt")
+        legacy = not editing and not rec.get("plan") and rec["digest"] == hashlib.sha256(
+            base.parse_prompt(text, aspect)["line"].encode()).hexdigest()
+        if not legacy and rec["digest"] != key:
+            raise ValueError("Request ID already used for different prompt, sources or settings")
         return dict(base.summary(rec), duplicate=True, submitted=False)
     if submit and any(r["status"] == "pending" for r in records()):
         raise ValueError("Poll pending request first")
-    rec = dict(request=request_id, digest=digest, status="pending",
-               prefix=parsed["body"][:72], aspect=parsed["aspect"], created=time.time())
-    used = parsed["used"]
-    result = browser("imagine", line=parsed["line"], aspect=parsed["aspect"],
-                     submit=submit, record=rec, ledger=str(path),
-                     style=bool({"sref","profile"} & used),
-                     personal=bool({"profile","stylize"} & used))
-    return dict(result, request_id=request_id)
+    if submit and not chinese.strip():
+        raise ValueError("Supply the Chinese version for the image record")
+    rec = dict(request=request_id, digest=key, status="pending", plan=plan, chinese=chinese,
+               prefix=plan["body"][:72], aspect=plan["aspect"], created=time.time())
+    extra = {}
+    if region or reframe:
+        if len(refs) != 1 or "job" not in refs[0]:
+            raise ValueError("Select/Reframe needs one visible folder job")
+        extra = refs[0]
+    result = browser("region" if extra else plan["mode"], plan=plan, submit=submit,
+                     record=rec, ledger=str(path), upload=upload, **extra)
+    return dict(result, request_id=request_id, plan=plan, summary=describe(plan, result))
+
+
+@mcp.tool()
+@locked
+def imagine(text: str, request_id: str, aspect: str = "4:5", submit: bool = False,
+            chinese: str = "", personal: bool = False, moodboard: str = "",
+            stylize: int | None = None, raw: bool = True,
+            weights: list[float] | None = None) -> dict[str, object]:
+    """Plan for this image, not the last image. English text, Chinese version, aspect, stylize 0..1000.
+    personal=true uses ONLY the pinned profile. moodboard: empty=off, 'default'=board 1, or named board.
+    Optional weights [profile, board] require verification. Only submit authorized Relax requests.
+    Preflight by default. Use edit for actual changes to a source. Reuse the request_id when retrying."""
+    return run_request(text, request_id, aspect, submit, chinese, personal, moodboard,
+                       stylize, raw, weights)
+
+
+@mcp.tool()
+@locked
+def edit(text: str, request_id: str, sources: list[str], aspect: str,
+         chinese: str = "", submit: bool = False, personal: bool = False, moodboard: str = "",
+         stylize: int | None = None, raw: bool = True, weights: list[float] | None = None,
+         region: list[float] | None = None, reframe: str = "", upload: bool = False) -> dict[str, object]:
+    """Edit 1..4 images in order. Use folder UUID#1..4 or authorized absolute local files.
+    Use source aspect unless requested otherwise. Text specifies change and preservation, chinese is its translation.
+    submit=true sends one verified Relax edit. Local files require upload=true for dry runs.
+    region=[left,top,width,height] in 0..1 or reframe ratio use native editor preview only (no verified Relax).
+    Never substitute a generation for a blocked edit."""
+    return run_request(text, request_id, aspect, submit, chinese, personal, moodboard,
+                       stylize, raw, weights, sources, region, reframe, upload)
+
+
+def describe(plan, check):
+    mode = "编辑" if plan["sources"] else "生图"
+    readings = check.get("observed", {})
+    percent = readings.get("stylize_percent")
+    value = str(plan["stylize"]) + (f"（{percent}）" if percent else "")
+    parts = [mode, plan.get("reframe") or plan["aspect"],
+             plan["profile"] or "个人关", plan["board"] or "情绪板关", "风格化 " + value]
+    if plan["requested_mix"]:
+        parts.append("请求配比 " + " / ".join(f"{v:g}%" for v in plan["requested_mix"]))
+    parts.append("Relax" if "Relax" in readings.get("selected", []) else "速度未核实")
+    return " · ".join(parts)
+
+
+def save_recipe(rec):
+    """Persist actual card parameters separately from what was requested and confirmed before send."""
+    if "plan" not in rec:
+        return {}
+    folder = cfg.output_dir / rec["job"]
+    folder.mkdir(exist_ok=True, parents=True)
+    params = rec.get("actual", [])
+    plan = rec["plan"]
+    codes = [item.split()[1:] for item in params if item.startswith(("--p ", "--profile "))]
+    actual_codes = [v.split("::")[0] for group in codes for v in group]
+    mismatches = []
+    for code in plan["codes"]:
+        if code not in actual_codes:
+            mismatches.append("Profile/board code not confirmed on result: " + code)
+    if plan["board"] in ("", settings.get("windows_board", {}).get("name")):
+        if set(actual_codes) - set(plan["codes"]):
+            mismatches.append("Unexpected profile or moodboard code")
+    if plan["raw"] != ("--raw" in params):
+        mismatches.append("Raw setting not confirmed on result")
+    if not params:
+        mismatches.append("No parameters visible on the result card")
+    for item in params:
+        if item.startswith(("--stylize ", "--s ")) and item.split()[1] != str(plan["stylize"]):
+            mismatches.append("Stylize mismatch")
+        if item.startswith("--ar ") and item.split()[1] != plan["aspect"]:
+            mismatches.append("Aspect mismatch")
+        if item.startswith(("--fast", "--turbo")):
+            mismatches.append("Speed mismatch")
+    summary = describe(plan, rec["checked"])
+    record = dict(request=rec["request"], job=rec["job"], chinese=rec["chinese"],
+                  summary=summary,
+                  requested=plan, before_send=rec["checked"], actual_parameters=params,
+                  result_codes=actual_codes, discrepancies=mismatches)
+    target = folder / "parameters.json"
+    target.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf8")
+    return dict(parameters=str(target), summary=summary, actual=params, discrepancies=mismatches)
+
 
 
 def image(job, i):
@@ -136,13 +230,15 @@ def poll(request_id: str, wait_seconds: int = 0, save: bool = False) -> dict[str
         if len(matches) > 1:
             raise ValueError("Ambiguous matching jobs")
         if matches and set(jobs[matches[0]]["images"]) == set(range(4)):
-            rec.update(status="complete", job=matches[0])
+            rec.update(status="complete", job=matches[0], actual=jobs[matches[0]].get("parameters", []))
             write_record(path, rec)
             break
         if time.monotonic() >= end:
             break
         time.sleep(3)
     result = base.summary(rec)
+    if rec["status"] == "complete":
+        result.update(save_recipe(rec))
     if save and rec["status"] == "complete":
         result["files"] = save_images(rec["job"], 0)
     return result

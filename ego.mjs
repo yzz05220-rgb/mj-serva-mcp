@@ -47,37 +47,16 @@ async function run() {
       const id=a.pathname.split('/')[2], index=new URL(a.href).searchParams.get("index");
       if(!/^[0-9a-f-]{36}$/.test(id)||! /^[0-3]$/.test(index)) continue;
       const card=a.parentElement.parentElement.parentElement;
-      const entry=jobs[id]??={prefix:card.innerText.trim().slice(0,100),images:[]};
+      const entry=jobs[id]??={prefix:card.innerText.trim().slice(0,100),images:[],parameters:[...card.querySelectorAll("button")].map(b=>b.innerText.trim()).filter(t=>t.startsWith("--")).map(t=>t.split("\n")[0])};
       if(a.querySelector('img') && card.innerText.includes("Rerun")) entry.images.push(+index);
-      if(action==="detail" && c.job===id && +index===c.index){a.click();return true}
+      if(action==="detail" && c.job===id && +index===c.index && location.href===c.url){a.click();return true}
     }
     if(action==="detail") throw Error("Image not in folder");
     if(action==="status") return {jobs,options,draft:!!field.value};
-    if(action==="clear"){
-      if(field.value===c.line){field.select();document.execCommand("delete")}
-      return !field.value;
-    }
-    const expected=["Image","Attachments",...c.defaults,"Settings"];
-    if(action==="fill"){
-      if(field.value || !["Settings","Settings · Relax"].includes(options[4]) ||
-         options.length!==5 || expected.slice(0,4).some((v,i)=>options[i]!==v))
-        throw Error("Draft or unexpected defaults: "+options.join(", "));
-      field.focus();
-      if(!document.execCommand("insertText",false,c.line)) throw Error("Cannot fill");
-      return true;
-    }
-    const settings=options[4]?.split(" · ")||[];
-    const sends=field.parentElement.parentElement.parentElement.querySelectorAll("button.group-button");
-    if(field.value!==c.line || document.activeElement!==field || sends.length!==1 || sends[0].disabled ||
-       options.length!==5 || options[0]!=="Image · "+c.aspect || options[1]!=="Attachments" ||
-       !(options[2]===expected[2] || (c.style && options[2].startsWith("Styles · "))) ||
-       !(options[3]===expected[3] || (c.personal && options[3].startsWith("Personalization · "))) ||
-       settings[0]!=="Settings" || !settings.includes("raw") || !settings.includes("Relax") ||
-       /fast|turbo|draft/i.test(options[4])) throw Error("Unsafe prompt or send control: "+options.join(", "));
-    if(action==="send") sends[0].click();
-    return {ready:true,options,submitted:action==="send"};
+    throw Error("Unknown operation");
   },{c:cfg,action});
   if(cfg.mode==="status") return inspect("status");
+  if(cfg.mode==="catalog")return {editor:await details(), ...await inspect("status")};
   if(cfg.mode==="download"){
     await inspect("detail");
     try {
@@ -95,19 +74,6 @@ async function run() {
       await until(async()=>await p.url()===cfg.url);
     }
   }
-  let armed=false, filled=false;
-  try {
-    filled=await inspect("fill");
-    await wait(800);
-    const result=await inspect("check");
-    if(!cfg.submit) return result;
-    const {writeFileSync}=await import("node:fs");
-    const before=await inspect("status");
-    writeFileSync(cfg.ledger,JSON.stringify({...cfg.record,previous:Object.keys(before.jobs)}),{flag:"wx"});
-    armed=true;
-    return await inspect("send");
-  } finally {
-    if(filled && !armed && !await inspect("clear")) throw Error("Draft preserved; verify manually");
-  }
+  return cfg.mode==="region" ? regionPreview(inspect) : compose(inspect);
 }
 console.log("MJ_RESULT="+JSON.stringify(await run()));

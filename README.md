@@ -6,10 +6,16 @@ Windows 使用 `windows_server.py`。下方原版说明中的 AppleScript、Safa
 
 1. 在当前 Windows 桌面登录 Ego Lite 的 Midjourney 英文界面，允许 www.midjourney.com 下载多个文件。保留浏览器默认下载目录，或在配置中填写实际路径。
 2. 运行 `py -3.12 -m venv .venv` 和 `.venv\Scripts\python.exe -m pip install mcp==1.30.0`。
-3. 将 config.example.json 复制为 config.json，填写 folder_id、folder_name、owner。Windows 使用 Ego 默认档案，不读取 Chrome 登录凭据。默认只接受空风格和空个性化设置。需要保留既有配置时，把 status 返回的 Styles 和 Personalization 两个完整标签按顺序写入 windows_defaults 数组。标签变化会阻止提交。
+3. 将 config.example.json 复制为 config.json，填写 folder_id、folder_name、owner。Windows 使用 Ego 默认档案，不读取 Chrome 登录凭据。默认只接受空风格和空个性化设置。需要保留既有配置时，把 status 返回的 Styles 和 Personalization 两个完整标签按顺序写入 windows_defaults 数组。配置文件中的 windows_personal 和 windows_board 分别包含 name 和 code 字段，指定唯一允许的个人配置及默认情绪板。网页闲置时的设置只用于防止覆盖草稿和恢复界面，不决定新图的参数。
 4. 在 T3 Code 中添加本地 stdio 服务 mj_serva，命令用虚拟环境 python.exe 绝对路径，参数依次为 `-X`、`utf8`、windows_server.py 绝对路径。可用 MJ_EGO 指定 ego-browser.exe 位置。
-5. 调用 status 检查目录和草稿。imagine 默认只试填，同一 request_id 加 submit=true 可提交一次 Raw + Relax。用 poll 查询，完成后用 download 下载，index 为 1 至 4，0 表示全部。原图保存在 downloads 下按任务编号分组。只识别当前文件夹可见的任务。请保留 MJ Serva Windows 专用标签页，不要在其中编辑草稿或切换目录。
+5. 调用 status 检查目录和草稿。imagine 和 edit 默认只试填。填写英文 text、中文 chinese 和独立的 request_id，加 submit=true 可提交一次已核对的 Relax 任务。用 poll 查询，完成后用 download 下载，index 为 1 至 4，0 表示全部。原图保存在 downloads 下按任务编号分组。只识别当前文件夹可见的任务。请保留 MJ Serva Windows 专用标签页，不要在其中编辑草稿或切换目录。
 6. 若中断，先用原编号查询。确认没有提交后才可调用 release_pending，另用新编号重试。Windows 版不提供 macOS 的 restore。离线测试命令为 `.venv\Scripts\python.exe -X utf8 -m unittest`。
+
+### 逐图选择与编辑
+
+- 每张图独立选择 aspect、raw、stylize、personal 和 moodboard。个人配置开关只作用于本机指定的配置。情绪板空字符串为关闭，default 选择指定的默认板，也可传精确板名。风格化百分比由网页回读。weights 按个人、情绪板的顺序表示请求配比，如果网页不能证实两项权重，工具保留预检并停止提交。
+- edit 的 sources 接受 1 至 4 个来源，按顺序传入目录内可见的任务 UUID 加 #1 至 #4，或已获准上传的本机图片绝对路径。底图放第一位，aspect 传原图或要求的比例。对本机文件试填会上传，须显式传 upload=true。region 接收相对坐标组成的左、上、宽、高。reframe 接受网页提供的比例，例如 1:1。这两个操作在原生编辑器中预检后撤销，独立编辑框尚无 Relax 回读。新版网页没有图层入口。
+- 调用 poll 时会把 parameters.json 写入任务的原图目录。摘要、双语提示词、来源、指定配置、实际网页设置、结果参数和不一致项分别记录。网页显示的 V9 是任务版本，官方说明 V9 图片编辑使用 V8.2 Edit Model。
 
 ## 上游 macOS 版
 

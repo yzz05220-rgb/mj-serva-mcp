@@ -50,6 +50,34 @@ class WindowsTests(unittest.TestCase):
         self.browser.return_value["jobs"]["new"] = card
         self.assertEqual(self.win.poll("abc")["job"], "new")
 
+    def test_do_not_resubmit_a_completed_edit(self):
+        self.browser.return_value = dict(submitted=False)
+        args = dict(text="Change the teapot glaze to green", request_id="tea", aspect="4:5",
+                    sources=["11111111-2222-4333-8444-555555555555#1"], chinese="只改壶色")
+        self.win.edit(**args)
+        record = self.browser.call_args.kwargs["record"]
+        record.update(status="complete", job="22222222-2222-4333-8444-555555555555")
+        (self.root / "tea.json").write_text(json.dumps(record))
+        self.assertTrue(self.win.edit(**args, submit=True)["duplicate"])
+        with self.assertRaises(ValueError):
+            self.win.edit(**dict(args, stylize=50), submit=True)
+        self.assertEqual(self.browser.call_count, 1)
+
+    def test_actual_parameters_and_display_percent(self):
+        self.browser.return_value = dict(submitted=False)
+        self.win.imagine("A ceramic teapot", "qa", stylize=230, chinese="陶瓷茶壶")
+        record = self.browser.call_args.kwargs["record"]
+        record.update(job="123", actual=["--raw", "--stylize 100", "--profile other"],
+                      checked={"observed": {"stylize_percent": "57%", "selected": ["Relax"]}})
+        result = self.win.save_recipe(record)
+        self.assertIn("57%", result["summary"])
+        self.assertIn("Stylize mismatch", result["discrepancies"])
+        self.assertIn("Unexpected profile or moodboard code", result["discrepancies"])
+        saved = json.loads(Path(result["parameters"]).read_text(encoding="utf8"))
+        self.assertEqual(saved["chinese"], "陶瓷茶壶")
+        self.assertEqual(saved["result_codes"], ["other"])
+        self.assertEqual(saved["requested"]["stylize"], 230)
+
     def test_ambiguous_job(self):
         self.pending()
         card = dict(prefix="ceramic cup", images=[0,1,2,3])
