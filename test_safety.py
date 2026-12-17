@@ -109,7 +109,7 @@ class ConfigValidation(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(Path(mj.__file__).resolve())],
                 cwd=td,
-                env={"PATH": "/usr/bin:/bin", "MJ_CONFIG_FILE": ""},
+                env={**{k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}, "MJ_CONFIG_FILE": ""},
                 text=True,
                 capture_output=True,
                 check=False,
@@ -1970,6 +1970,7 @@ class SafariSupport(unittest.TestCase):
             res = mj.observe(rec)
             self.assertEqual(res["status"], "pending")
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS Foundation")
     def test_r1_l2_popup_button_accepts_int_and_nsnumber_one(self):
         import Foundation
 

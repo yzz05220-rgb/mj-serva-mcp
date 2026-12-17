@@ -1,7 +1,6 @@
 """Local macOS stdio MCP server for one private Midjourney folder in Safari or Chromium browsers."""
 
 from dataclasses import dataclass
-import fcntl
 import functools
 import hashlib
 import json
@@ -16,8 +15,10 @@ import time
 from typing import Mapping
 from urllib.parse import parse_qs, urlsplit
 
-import AppKit as AK
-import ApplicationServices as AX
+if sys.platform == 'darwin':
+    import fcntl
+    import AppKit as AK
+    import ApplicationServices as AX
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("mj-serva")

@@ -1,5 +1,18 @@
 # mj-serva-mcp
 
+## Windows 版（Ego Lite 与 T3 Code）
+
+Windows 使用 `windows_server.py`。下方原版说明中的 AppleScript、Safari 和 uv 安装步骤仅适用于 macOS。网页自动操作存在账号风险。私有文件夹限制协作者，非隐身生成的图片仍可能出现在公开页面。
+
+1. 在当前 Windows 桌面登录 Ego Lite 的 Midjourney 英文界面，允许 www.midjourney.com 下载多个文件。保留浏览器默认下载目录，或在配置中填写实际路径。
+2. 运行 `py -3.12 -m venv .venv` 和 `.venv\Scripts\python.exe -m pip install mcp==1.30.0`。
+3. 将 config.example.json 复制为 config.json，填写 folder_id、folder_name、owner。Windows 使用 Ego 默认档案，不读取 Chrome 登录凭据。默认只接受空风格和空个性化设置。需要保留既有配置时，把 status 返回的 Styles 和 Personalization 两个完整标签按顺序写入 windows_defaults 数组。标签变化会阻止提交。
+4. 在 T3 Code 中添加本地 stdio 服务 mj_serva，命令用虚拟环境 python.exe 绝对路径，参数依次为 `-X`、`utf8`、windows_server.py 绝对路径。可用 MJ_EGO 指定 ego-browser.exe 位置。
+5. 调用 status 检查目录和草稿。imagine 默认只试填，同一 request_id 加 submit=true 可提交一次 Raw + Relax。用 poll 查询，完成后用 download 下载，index 为 1 至 4，0 表示全部。原图保存在 downloads 下按任务编号分组。只识别当前文件夹可见的任务。请保留 MJ Serva Windows 专用标签页，不要在其中编辑草稿或切换目录。
+6. 若中断，先用原编号查询。确认没有提交后才可调用 release_pending，另用新编号重试。Windows 版不提供 macOS 的 restore。离线测试命令为 `.venv\Scripts\python.exe -X utf8 -m unittest`。
+
+## 上游 macOS 版
+
 [English Documentation](./README.en.md)
 
 一个面向 macOS 的本地 stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 服务，通过 **macOS 辅助功能 (Accessibility API)** 与 **AppleScript** 操作你本机已登录的 Midjourney 网页，让 AI 编程助手（Codex、Claude Code、Antigravity、Gemini CLI 等）在严格护栏下安全地生成和下载图片。
