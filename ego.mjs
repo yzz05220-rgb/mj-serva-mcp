@@ -11,10 +11,15 @@ async function until(fn) {
 }
 async function run() {
   const url = await p.url();
-  if (url === "about:blank" || url.startsWith("chrome://newtab")) {
+  if (url === "about:blank" || /^chrome:\/\/(newtab|new-tab-page|new-tab-page-third-party)\/?$/.test(url)) {
     await p.goto(cfg.url,{timeout:30000});
   }
   if (await p.url() !== cfg.url) throw Error("Unexpected page in MJ Serva Windows");
+  if(cfg.refresh){
+    await checkInitial();
+    if(await p.evaluate(()=>!!document.querySelector('[role=dialog]')))throw Error("Folder dialog open");
+    await p.goto(cfg.url,{timeout:30000});
+  }
   await until(()=>p.evaluate(()=>document.querySelector('textarea[aria-label=Prompt]') != null));
   await until(()=>p.evaluate(owner=>{
     const buttons=[...document.querySelectorAll("button")].filter(b=>b.innerText==="Share");
@@ -26,7 +31,8 @@ async function run() {
   try {
     const lines=await until(()=>p.evaluate(()=>{
       const t=document.querySelector('[role=dialog]')?.innerText;
-      return t?.includes("GENERAL ACCESS") && t.split(/\n+/).map(s=>s.trim());
+      return t?.includes("GENERAL ACCESS") && t.includes("Owner") &&
+        /GENERAL ACCESS\s+\S/.test(t) && t.split(/\n+/).map(s=>s.trim());
     }));
     const i=lines.indexOf("Add"), j=lines.indexOf("GENERAL ACCESS");
     const members=lines.slice(i+1,j);
@@ -38,6 +44,15 @@ async function run() {
     await p.evaluate(()=>document.querySelector('[role=dialog] button[aria-label=Close]')?.click());
     await wait(350);
   }
+  // Only List exposes the complete prompt and per-card moderation result.
+  if(await p.evaluate(()=>{
+    const b=document.querySelector('button[aria-label=List][aria-pressed=false]');
+    if(!b)return false;
+    b.click();return true;
+  })){
+    await until(()=>p.evaluate(()=>!!document.querySelector('button[aria-label=List][aria-pressed=true]')));
+    await wait(600);
+  }
   const inspect = action=>p.evaluate(({c,action})=>{
     if(location.href!==c.url || document.querySelector('[role=dialog]')) throw Error("Folder changed");
     const field=document.querySelector('textarea[aria-label=Prompt]');
@@ -47,14 +62,42 @@ async function run() {
       const id=a.pathname.split('/')[2], index=new URL(a.href).searchParams.get("index");
       if(!/^[0-9a-f-]{36}$/.test(id)||! /^[0-3]$/.test(index)) continue;
       const card=a.parentElement.parentElement.parentElement;
-      const entry=jobs[id]??={prefix:card.innerText.trim().slice(0,100),images:[],parameters:[...card.querySelectorAll("button")].map(b=>b.innerText.trim()).filter(t=>t.startsWith("--")).map(t=>t.split("\n")[0])};
-      if(a.querySelector('img') && card.innerText.includes("Rerun")) entry.images.push(+index);
+      const prefix=card.innerText.trim().replace(/^(?:(?:Starting\.*|Waiting to start|Queued|\d+%)\s*\n)+/i,"").split(/\n--/)[0];
+      const entry=jobs[id]??={prefix,images:[],parameters:[...card.querySelectorAll("button")].map(b=>b.innerText.trim()).filter(t=>t.startsWith("--")).map(t=>t.split("\n")[0])};
+      if(a.querySelector('img') && card.innerText.includes("Rerun") &&
+         !card.innerText.split("\n").includes("Cancel") &&
+         !/^(Starting|Queued|Waiting to start|\d+%)/i.test(card.innerText.trim())) entry.images.push(+index);
       if(action==="detail" && c.job===id && +index===c.index && location.href===c.url){a.click();return true}
     }
     if(action==="detail") throw Error("Image not in folder");
-    if(action==="status") return {jobs,options,draft:!!field.value};
+    if(action==="status"){
+      const rejected=[];
+      for(const card of document.querySelectorAll("#pageScroll > div")){
+        if(!/^Sorry! The AI Moderator is unsure about this prompt\./.test(card.innerText))continue;
+        const body=card.lastElementChild?.innerText?.split(/\n--|\n\+ use prompt/)[0]?.trim();
+        if(body)rejected.push(body);
+      }
+      return {jobs,rejected,options,draft:!!field.value};
+    }
     throw Error("Unknown operation");
   },{c:cfg,action});
+  // The folder virtualizes older cards. Scroll its own container, not the window.
+  async function locate(job){
+    for(let i=0;i<64;i++){
+      const moved=await p.evaluate(({job,i})=>{
+        if(job && document.querySelector('a[href^="/jobs/'+job+'?"]'))return false;
+        const d=document.getElementById("pageScroll");
+        if(!d)return false;
+        const old=d.scrollTop;
+        d.scrollTop=i===0?0:old+d.clientHeight*0.85;
+        return old!==d.scrollTop || (i===0 && !!job);
+      },{job,i});
+      if(!moved)break;
+      await wait(240);
+      if(!job)break;
+    }
+  }
+  await locate(cfg.job || cfg.plan?.sources?.find(s=>s.job)?.job || "");
   if(cfg.mode==="status") return inspect("status");
   if(cfg.mode==="catalog")return {editor:await details(), ...await inspect("status")};
   if(cfg.mode==="download"){

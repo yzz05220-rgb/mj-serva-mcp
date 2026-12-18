@@ -22,6 +22,8 @@ class WindowsTests(unittest.TestCase):
         import windows_server as win
         self.win = win
         self.enterContext(patch.object(win, "cfg", cfg))
+        self.enterContext(patch.object(win, "queue", self.root / "queue"))
+        self.wake = self.enterContext(patch.object(win, "wake"))
         self.browser = self.enterContext(patch.object(win, "browser"))
 
     def pending(self):
@@ -36,11 +38,71 @@ class WindowsTests(unittest.TestCase):
             self.win.download("11111111-2222-4333-8444-555555555555")
         self.browser.assert_not_called()
 
-    def test_pending_blocks_second_submission(self):
+    def test_pending_does_not_block_distinct_submission(self):
         self.pending()
-        with self.assertRaises(ValueError):
-            self.win.imagine("A ceramic cup", "second", submit=True)
+        self.browser.return_value = dict(submitted=True)
+        self.win.imagine("A ceramic cup", "second", chinese="瓷杯", submit=True)
+        self.browser.assert_called_once()
+
+    def test_sixteen_items_resume_rejection_and_same_prefix(self):
+        w = self.win
+        photo = self.root / "source.png"
+        photo.write_bytes(b"mock photo")
+        items = [w.BatchItem(request_id=f"job{i}", text="A long view of the wide meadow " * 4 + str(i),
+                             sources=[str(photo)] if i % 2 else None, chinese="草地") for i in range(16)]
+        self.assertEqual(len(w.batch(items)["items"]), 16)
         self.browser.assert_not_called()
+        self.wake.assert_not_called()
+        self.assertEqual(w.batch(items[1:2], submit=True)["items"][0]["status"], "invalid")
+        self.assertTrue(all(r["status"]=="queued" for r in w.batch(items, True, True)["items"]))
+        self.assertTrue(all(r["duplicate"] for r in w.batch(items, True, True)["items"]))
+        sent = []
+        jobs = {}
+        def simulate(mode, **kw):
+            if mode == "status":
+                return dict(jobs={k:dict(v,images=list(range(4))) for k,v in jobs.items()})
+            rec = kw["record"]
+            sent.append(rec["request"])
+            if rec["request"] == "job4":
+                raise RuntimeError("Failed preflight")
+            rec.update(previous=list(jobs),checked={},priorRejections=0)
+            w.write_record(Path(kw["ledger"]),rec)
+            body = rec["plan"]["body"]
+            if rec["request"] == "job2":
+                return dict(submitted=True, snapshot=dict(jobs=jobs,rejected=[body]))
+            jobs[rec["request"]] = dict(prefix=body,images=[])
+            if rec["request"] == "job6":
+                raise RuntimeError("Connection lost after click")
+            return dict(submitted=True,snapshot=dict(jobs=jobs))
+        self.browser.side_effect = simulate
+        ids = [i.request_id for i in items]
+        w.dispatch_step()
+        self.assertEqual(w.batch_status(ids, resume=True)["items"][0]["status"],"pending")
+        for _ in range(24):
+            if not w.dispatch_step():
+                break
+        self.assertEqual(sent,ids)
+        for row in w.batch_status(ids)["items"]:
+            req = row["request"]
+            self.assertEqual(row["status"],{"job2":"rejected","job4":"failed"}.get(req,"complete"))
+            if "job" in row:
+                self.assertEqual(row["job"],req)
+        self.assertFalse(list(w.queue.glob("*.json")))
+
+    def test_old_rejection_and_partial_job(self):
+        self.pending()
+        w = self.win
+        rec = json.loads(self.path.read_text())
+        rec.update(plan=dict(body="ceramic cup"),priorRejections=1)
+        state = dict(jobs={},rejected=["ceramic cup","ceramic cup with sugar"])
+        w.reconcile(rec,state)
+        self.assertEqual(rec["status"],"pending")
+        state["jobs"]["cup"] = dict(prefix="ceramic cup",images=[])
+        w.reconcile(rec,state)
+        self.assertEqual(rec["job"],"cup")
+        state["rejected"].append("ceramic cup")
+        w.reconcile(rec,state)
+        self.assertEqual(rec["status"],"pending")
 
     def test_ignore_old_and_partial(self):
         self.pending()

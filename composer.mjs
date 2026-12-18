@@ -69,7 +69,7 @@ async function setPerson(enabled, strength) {
 async function checkInitial() {
   const s=await read();
   if(s.url!==cfg.url || s.text!=="" || s.labels.length!==5 ||
-     s.labels[0]!=="Image" || s.labels[1]!=="Attachments" ||
+     !["Image","Image · Thinking"].includes(s.labels[0]) || s.labels[1]!=="Attachments" ||
      !["Styles",cfg.defaults[0]].includes(s.labels[2]) ||
      !["Personalization",cfg.defaults[1]].includes(s.labels[3]) ||
      !["Settings","Settings · Relax"].includes(s.labels[4]))throw Error("Existing draft, attachments or changed page defaults. Preserved.");
@@ -181,7 +181,7 @@ async function compose(inspect) {
     const [image,files,style,profile,settings]=s.labels;
     const problems=[];
     if(s.url!==cfg.url || s.text!==plan.line || s.labels.length!==5)throw Error("Prompt changed");
-    if(image!=="Image · "+plan.aspect)problems.push("aspect");
+    if(image.replace(" · Thinking","")!=="Image · "+plan.aspect)problems.push("aspect");
     if(files!==input.labels[1])problems.push("attachments changed");
     if(!plan.style_reference && style!==(plan.board?"Styles · "+plan.board:"Styles"))
       problems.push("moodboard");
@@ -210,7 +210,8 @@ async function compose(inspect) {
         send.length===1 && !send[0].disabled;
     },{url:cfg.url,line:plan.line,labels:s.labels});
     if(!safe)throw Error("Send control or composer changed");
-    writeFileSync(cfg.ledger,JSON.stringify({...cfg.record,checked,previous:Object.keys(prev.jobs)}),{flag:"wx"});
+    const priorRejections=prev.rejected.filter(body=>body===plan.body).length;
+    writeFileSync(cfg.ledger,JSON.stringify({...cfg.record,checked,previous:Object.keys(prev.jobs),priorRejections}),{flag:"wx"});
     await p.evaluate(c=>{
       const f=document.querySelector('textarea[aria-label=Prompt]');
       const send=f.parentElement.parentElement.parentElement.querySelectorAll("button.group-button");
@@ -222,8 +223,15 @@ async function compose(inspect) {
     },{url:cfg.url,line:plan.line,labels:s.labels});
     sent=true;
     await until(async()=>!(await read()).text);
-    await wait(600);
-    return {...result,submitted:true};
+    // Bind the new card before a later submission can push it out of view.
+    for(let i=0;i<14;i++){
+      await wait(450);
+      const snapshot=await inspect("status");
+      if(Object.keys(snapshot.jobs).some(id=>!(id in prev.jobs)) ||
+         snapshot.rejected.filter(body=>body===plan.body).length>priorRejections)
+        return {...result,submitted:true,snapshot};
+    }
+    return {...result,submitted:true,snapshot:await inspect("status")};
   } finally {
     const s=await read();
     if(s.url===cfg.url && (!s.text || (filled && s.text===plan.line && !sent))){

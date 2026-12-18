@@ -11,6 +11,14 @@ Windows 使用 `windows_server.py`。下方原版说明中的 AppleScript、Safa
 5. 调用 status 检查目录和草稿。imagine 和 edit 默认只试填。填写英文 text、中文 chinese 和独立的 request_id，加 submit=true 可提交一次已核对的 Relax 任务。用 poll 查询，完成后用 download 下载，index 为 1 至 4，0 表示全部。原图保存在 downloads 下按任务编号分组。只识别当前文件夹可见的任务。请保留 MJ Serva Windows 专用标签页，不要在其中编辑草稿或切换目录。
 6. 若中断，先用原编号查询。确认没有提交后才可调用 release_pending，另用新编号重试。Windows 版不提供 macOS 的 restore。离线测试命令为 `.venv\Scripts\python.exe -X utf8 -m unittest`。
 
+### Windows 批量任务
+
+每台电脑各自登录 Ego，执行一次 `.\install-worker.ps1` 注册当前桌面的按需任务。空闲时退出。专用标签页在新标签状态时会自动打开目录，并切换为列表视图核对完整提示词。碰到其他网址、已有草稿或无法确认登录的情况会停止。保持桌面登录和联网，提交后可以切到其他窗口。
+
+多条用 `batch(items, submit=true)`。每条填写独立的 request_id、text、chinese、aspect 和所需参数。十几张分别修改的图分成十几条，各自填写 sources，单条仍为 1 到 4 张底图。上传本地文件另传 upload=true。默认只做离线校验。queued 表示已存入本机队列，逐条核验 Relax 后发送。工具会限制同时跟踪的活跃任务数，实际速度取决于 MJ。
+
+用 `batch_status(request_ids)` 看进度，桌面中断后在原机传 resume=true 唤醒。pending 表示已记录待核对，不能重复提交。rejected 表示平台审核未放行，failed 和 invalid 的具体原因见 reason。长时间未确认的任务保留原编号，用 poll 复查。complete 后用 poll(save=true) 取图。两机共用 MJ 目录，各自保存队列和原图，避免在另一台重复提交同一批。
+
 ### 逐图选择与编辑
 
 - 每张图独立选择 aspect、raw、stylize、personal 和 moodboard。个人配置开关只作用于本机指定的配置。情绪板空字符串为关闭，default 选择指定的默认板，也可传精确板名。风格化百分比由网页回读。weights 按个人、情绪板的顺序表示请求配比，如果网页不能证实两项权重，工具保留预检并停止提交。

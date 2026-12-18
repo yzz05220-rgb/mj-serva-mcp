@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+import sys
+from pydantic import BaseModel, ConfigDict
 
 import server as base
 import recipe
@@ -20,17 +22,37 @@ config = Path(os.environ.get("MJ_CONFIG_FILE", base.ROOT / "config.json"))
 settings = json.loads(config.read_text(encoding="utf8")) if config.is_file() else {}
 defaults = settings.get(
     "windows_defaults", ["Styles", "Personalization"])
-ego = os.environ.get("MJ_EGO") or shutil.which("ego-browser")
+ego = os.environ.get("MJ_EGO") or shutil.which("ego-browser") or str(
+    Path.home()/".local/share/ego/active_version_dir/ego-browser.exe")
+version = Path.home()/".local/share/ego/lite_running_version"
+if not Path(ego).is_file() and version.exists():
+    ego = str(Path(version.read_text(encoding="utf8").strip()) / "ego-browser.exe")
+queue = cfg.state_dir / "queue"
+task_name = "MJ-Serva-Desktop"
 
 
 def locked(fn):
     @functools.wraps(fn)
     def call(*args, **kwargs):
         with (cfg.state_dir / "session.lock").open("a+b") as f:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            deadline = time.monotonic() + (0 if "--worker" in sys.argv else 55)
+            while True:
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("MJ desktop busy. Check the same request ID.")
+                    time.sleep(.25)
             return fn(*args, **kwargs)
     return call
+
+
+def wake():
+    (cfg.state_dir / "worker.error").unlink(missing_ok=True)
+    subprocess.run(["schtasks.exe", "/Run", "/TN", task_name], check=True,
+                   capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def browser(mode, **params):
@@ -57,14 +79,21 @@ def records():
 def status(inspect_settings: bool = False) -> dict[str, object]:
     """Verify sole owner and private folder, show active defaults and pending requests."""
     state = browser("catalog" if inspect_settings else "status")
+    for r in records():
+        if r["status"] == "pending":
+            reconcile(r, state)
+    state.pop("rejected", None)
     return dict(folder=cfg.folder_name, owner=cfg.owner, private=True,
                 personal=settings.get("windows_personal"), default_moodboard=settings.get("windows_board"),
                 visible_jobs=list(state.pop("jobs")), **state,
+                queued=[p.stem for p in queue.glob("*.json") if not base.ledger(p.stem).exists()],
+                rejected=[r["request"] for r in records() if r["status"] == "rejected"],
                 pending=[r["request"] for r in records() if r["status"] == "pending"])
 
 
 def run_request(text, request_id, aspect, submit, chinese, personal, moodboard, stylize,
-                raw, weights, sources=None, region=None, reframe="", upload=False):
+                raw, weights, sources=None, region=None, reframe="", upload=False,
+                prepare_only=False, expected_digest=None):
     path = base.ledger(request_id)
     editing = sources is not None
     refs = recipe.references(sources) if editing else []
@@ -80,12 +109,23 @@ def run_request(text, request_id, aspect, submit, chinese, personal, moodboard, 
         if not legacy and rec["digest"] != key:
             raise ValueError("Request ID already used for different prompt, sources or settings")
         return dict(base.summary(rec), duplicate=True, submitted=False)
-    if submit and any(r["status"] == "pending" for r in records()):
-        raise ValueError("Poll pending request first")
+    if expected_digest and expected_digest != key:
+        raise ValueError("Image or settings changed after queueing")
+    waiting = queue / (request_id + ".json")
+    if waiting.exists() and not expected_digest:
+        old = json.loads(waiting.read_text(encoding="utf8"))
+        if old["digest"] != key:
+            raise ValueError("Request ID already queued with different settings")
+        return dict(request=request_id, status="queued", duplicate=True, submitted=False)
     if submit and not chinese.strip():
         raise ValueError("Supply the Chinese version for the image record")
     rec = dict(request=request_id, digest=key, status="pending", plan=plan, chinese=chinese,
                prefix=plan["body"][:72], aspect=plan["aspect"], created=time.time())
+    if prepare_only:
+        return rec
+    if submit and any(r["status"] == "pending" and not r.get("job") and
+                      r.get("plan", {}).get("body") == plan["body"] for r in records()):
+        raise ValueError("Identical prompt still awaiting a job ID. Check original request.")
     extra = {}
     if region or reframe:
         if len(refs) != 1 or "job" not in refs[0]:
@@ -93,6 +133,13 @@ def run_request(text, request_id, aspect, submit, chinese, personal, moodboard, 
         extra = refs[0]
     result = browser("region" if extra else plan["mode"], plan=plan, submit=submit,
                      record=rec, ledger=str(path), upload=upload, **extra)
+    snapshot = result.pop("snapshot", None)
+    if snapshot and path.exists():
+        _, sent = base._read_ledger(request_id)
+        reconcile(sent, snapshot)
+        result.update(base.summary(sent))
+        if sent["status"] == "rejected":
+            result.update(submitted=False, ready=False, problems=["MJ moderation rejected this prompt"])
     return dict(result, request_id=request_id, plan=plan, summary=describe(plan, result))
 
 
@@ -217,35 +264,62 @@ def download(job: str, index: int = 0) -> dict[str, object]:
     return {"files": save_images(job, index)}
 
 
-@mcp.tool()
+def reconcile(rec, state):
+    if rec["status"] != "pending":
+        return
+    jobs = state["jobs"]
+    body = rec.get("plan", {}).get("body")
+    if rec.get("job"):
+        matches = [rec["job"]] if rec["job"] in jobs else []
+    else:
+        claimed = {r.get("job") for r in records() if r["request"] != rec["request"]}
+        matches = [key for key, card in jobs.items() if key not in rec["previous"] and key not in claimed
+                   and (base.norm_prefix(card["prefix"]) == base.norm_prefix(body) if body else
+                        base.norm_prefix(card["prefix"]).startswith(base.norm_prefix(rec["prefix"])))]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous matching jobs")
+    if matches:
+        rec["job"] = matches[0]
+        card = jobs[rec["job"]]
+        if set(card["images"]) == set(range(4)):
+            rec.update(status="complete", actual=card.get("parameters", []))
+    elif not rec.get("job") and body and state.get("rejected", []).count(body) > rec.get("priorRejections", 0):
+        rec.update(status="rejected", reason="MJ moderation")
+    else:
+        return
+    write_record(base.ledger(rec["request"]), rec)
+
+
 @locked
-def poll(request_id: str, wait_seconds: int = 0, save: bool = False) -> dict[str, object]:
-    """Check one submitted request, optionally wait up to 45s and save all four originals."""
-    path, rec = base._read_ledger(request_id)
-    end = time.monotonic() + min(45, max(0, wait_seconds))
-    while rec["status"] == "pending":
-        jobs = browser("status")["jobs"]
-        matches = [key for key, card in jobs.items() if key not in rec["previous"]
-                   and base.norm_prefix(card["prefix"]).startswith(base.norm_prefix(rec["prefix"]))]
-        if len(matches) > 1:
-            raise ValueError("Ambiguous matching jobs")
-        if matches and set(jobs[matches[0]]["images"]) == set(range(4)):
-            rec.update(status="complete", job=matches[0], actual=jobs[matches[0]].get("parameters", []))
-            write_record(path, rec)
-            break
-        if time.monotonic() >= end:
-            break
-        time.sleep(3)
+def refresh(request_id, save):
+    if not base.ledger(request_id).exists() and (queue / (request_id + ".json")).exists():
+        return dict(request=request_id, status="queued")
+    _, rec = base._read_ledger(request_id)
+    if rec["status"] == "pending":
+        reconcile(rec, browser("status", job=rec.get("job")))
     result = base.summary(rec)
+    if rec.get("reason"):
+        result["reason"] = rec["reason"]
     if rec["status"] == "complete":
         result.update(save_recipe(rec))
-    if save and rec["status"] == "complete":
-        result["files"] = save_images(rec["job"], 0)
+        if save:
+            result["files"] = save_images(rec["job"], 0)
     return result
 
 
+@mcp.tool()
+def poll(request_id: str, wait_seconds: int = 0, save: bool = False) -> dict[str, object]:
+    """Check one request, optionally wait up to 45s and save all four originals."""
+    end = time.monotonic() + min(45, max(0, wait_seconds))
+    while True:
+        result = refresh(request_id, save)
+        if result["status"] not in ("queued", "pending") or time.monotonic() >= end:
+            return result
+        time.sleep(3)
+
+
 def write_record(path, rec):
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(rec), encoding="utf8")
     tmp.replace(path)
 
@@ -262,5 +336,145 @@ def release_pending(request_id: str, confirm_not_submitted: bool = False) -> dic
     return base.summary(rec)
 
 
+class BatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    request_id: str
+    text: str
+    chinese: str
+    aspect: str = "4:5"
+    sources: list[str] | None = None
+    personal: bool = False
+    moodboard: str = ""
+    stylize: int | None = None
+    raw: bool = True
+    weights: list[float] | None = None
+
+
+@mcp.tool()
+@locked
+def batch(items: list[BatchItem], submit: bool = False, upload: bool = False) -> dict[str, object]:
+    """Validate many prompts or edits offline. submit=true queues each for verified Relax.
+    One request_id per item. Local files need upload=true too. Check batch_status by ID."""
+    if not items:
+        raise ValueError("Provide at least one item")
+    results = []
+    for item in items:
+        args = item.model_dump()
+        try:
+            rec = run_request(**args, submit=True, prepare_only=True)
+            if rec.get("duplicate"):
+                results.append(rec)
+                continue
+            if submit and not upload and any("file" in src for src in rec["plan"]["sources"]):
+                raise ValueError("Local images require upload=true")
+            if submit:
+                queue.mkdir(exist_ok=True)
+                write_record(queue / (item.request_id + ".json"),
+                             dict(args=args, digest=rec["digest"], created=time.time_ns()))
+            results.append(dict(request=item.request_id, status="queued" if submit else "validated"))
+        except (ValueError, OSError) as exc:
+            results.append(dict(request=item.request_id, status="invalid", reason=str(exc)))
+    if submit and any(r["status"] == "queued" for r in results):
+        wake()
+    return dict(items=results, submitted=False)
+
+
+@mcp.tool()
+def batch_status(request_ids: list[str], resume: bool = False) -> dict[str, object]:
+    """Read local progress without touching Ego. Resume interrupted queue with resume=true.
+    Use poll(save=true) per completed ID to download its four PNGs."""
+    rows = []
+    for req in request_ids:
+        if base.ledger(req).exists():
+            _, r = base._read_ledger(req)
+            row = base.summary(r)
+            if r.get("reason"):
+                row["reason"] = r["reason"]
+        else:
+            row = dict(request=req, status="queued" if (queue / (req + ".json")).exists() else "unknown")
+        rows.append(row)
+    if resume and any(row["status"] in ("queued", "pending") for row in rows):
+        wake()
+    error = cfg.state_dir / "worker.error"
+    return dict(items=rows, worker_error=error.read_text(encoding="utf8") if error.exists() else None)
+
+
+@locked
+def dispatch_step():
+    waiting = []
+    active = []
+    for path in queue.glob("*.json"):
+        if base.ledger(path.stem).exists():
+            _, r = base._read_ledger(path.stem)
+            if r["status"] == "pending" and time.time() - r["created"] < 1800:
+                active.append(r)
+            else:
+                if r["status"] == "complete":
+                    save_recipe(r)
+                path.unlink()
+        else:
+            waiting.append((path, json.loads(path.read_text(encoding="utf8"))))
+    if not waiting and not active:
+        return False
+    if active:
+        # A disconnected folder can stay on Starting even after MJ has finished.
+        stale = [r for r in active if not r.get("refreshed") and time.time()-r["created"] > 120]
+        if stale:
+            for r in stale:
+                r["refreshed"] = True
+                write_record(base.ledger(r["request"]), r)
+        snapshot = browser("status", refresh=bool(stale))
+        for r in active:
+            try:
+                reconcile(r, snapshot)
+            except ValueError as exc:
+                r["reason"] = str(exc)
+                write_record(base.ledger(r["request"]), r)
+        pending = [r for r in active if r["status"] == "pending"]
+        if not waiting or sum(bool(r.get("job")) or time.time()-r["created"] < 120 for r in pending) >= 3:
+            # Older cards may no longer be mounted. Rotate lookups across pending jobs.
+            missing = [r for r in pending if r.get("job") and r["job"] not in snapshot["jobs"]]
+            if missing:
+                r = min(missing, key=lambda row: row.get("lookup", 0))
+                r["lookup"] = time.time()
+                reconcile(r, browser("status", job=r["job"]))
+                write_record(base.ledger(r["request"]), r)
+            return True
+    path, item = min(waiting, key=lambda pair: pair[1]["created"])
+    try:
+        result = run_request(**item["args"], submit=True, upload=True, expected_digest=item["digest"])
+        if not base.ledger(path.stem).exists():
+            raise ValueError(", ".join(result.get("problems", [])) or "Not submitted")
+    except Exception as exc:
+        # A ledger created before the click takes precedence even after a browser timeout.
+        if not base.ledger(path.stem).exists():
+            write_record(base.ledger(path.stem), dict(request=path.stem, digest=item["digest"],
+                         status="failed", reason=str(exc)[:500]))
+    return True
+
+
+def worker():
+    idle = 0
+    errors = 0
+    error = cfg.state_dir / "worker.error"
+    while idle < 3:
+        try:
+            idle = 0 if dispatch_step() else idle + 1
+            errors = 0
+            error.unlink(missing_ok=True)
+        except TimeoutError:
+            idle = 0
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            errors += 1
+            error.write_text(str(exc)[:500], encoding="utf8")
+            if errors >= 6:
+                return
+            time.sleep(12)
+        time.sleep(2)
+
+
 if __name__ == "__main__":
-    mcp.run()
+    if "--worker" in sys.argv:
+        worker()
+    else:
+        mcp.run()
