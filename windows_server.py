@@ -22,11 +22,11 @@ config = Path(os.environ.get("MJ_CONFIG_FILE", base.ROOT / "config.json"))
 settings = json.loads(config.read_text(encoding="utf8")) if config.is_file() else {}
 defaults = settings.get(
     "windows_defaults", ["Styles", "Personalization"])
-ego = os.environ.get("MJ_EGO") or shutil.which("ego-browser") or str(
-    Path.home()/".local/share/ego/active_version_dir/ego-browser.exe")
+# Windows SSH may reject a traverse of the active_version_dir junction (WinError 448).
 version = Path.home()/".local/share/ego/lite_running_version"
-if not Path(ego).is_file() and version.exists():
-    ego = str(Path(version.read_text(encoding="utf8").strip()) / "ego-browser.exe")
+ego = os.environ.get("MJ_EGO") or (
+    str(Path(version.read_text(encoding="utf-8-sig").strip()) / "ego-browser.exe")
+    if version.is_file() else shutil.which("ego-browser") or "ego-browser.exe")
 queue = cfg.state_dir / "queue"
 task_name = "MJ-Serva-Desktop"
 
