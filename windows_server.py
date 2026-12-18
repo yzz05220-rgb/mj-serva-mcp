@@ -58,14 +58,24 @@ def wake():
 def browser(mode, **params):
     data = dict(mode=mode, url=cfg.folder_url, name=cfg.folder_name,
                 owner=cfg.owner, defaults=defaults, person=settings.get("windows_personal", {}), **params)
+    files = ("finish.mjs",) if mode == "finish" else ("composer.mjs", "ego.mjs")
     script = "const cfg=" + json.dumps(data) + ";\n" + "\n".join(
-        (base.ROOT / filename).read_text(encoding="utf8") for filename in ("composer.mjs", "ego.mjs"))
+        (base.ROOT / filename).read_text(encoding="utf8") for filename in files)
     proc = subprocess.run([ego, "nodejs"], input=script, capture_output=True,
                           encoding="utf8", errors="replace", timeout=65,
                           creationflags=subprocess.CREATE_NO_WINDOW)
     for line in (proc.stdout + "\n" + proc.stderr).splitlines():
         if line.startswith("MJ_RESULT=") and not proc.returncode:
-            return json.loads(line[10:])
+            result = json.loads(line[10:])
+            if mode != "finish":
+                try:
+                    (cfg.state_dir / "last-use").touch()
+                    if "--worker" not in sys.argv and not any(queue.glob("*.json")):
+                        wake()
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    # A successful submission must never be retried because cleanup failed.
+                    result["cleanup_warning"] = str(exc)
+            return result
     raise RuntimeError((proc.stderr or proc.stdout)[:600])
 
 
@@ -84,6 +94,7 @@ def status(inspect_settings: bool = False) -> dict[str, object]:
             reconcile(r, state)
     state.pop("rejected", None)
     return dict(folder=cfg.folder_name, owner=cfg.owner, private=True,
+                speed_policy=settings.get("windows_speed", "Relax"), default_runs=2, personal_required=True,
                 personal=settings.get("windows_personal"), default_moodboard=settings.get("windows_board"),
                 visible_jobs=list(state.pop("jobs")), **state,
                 queued=[p.stem for p in queue.glob("*.json") if not base.ledger(p.stem).exists()],
@@ -146,13 +157,20 @@ def run_request(text, request_id, aspect, submit, chinese, personal, moodboard, 
 @mcp.tool()
 @locked
 def imagine(text: str, request_id: str, aspect: str = "4:5", submit: bool = False,
-            chinese: str = "", personal: bool = False, moodboard: str = "",
+            chinese: str = "", personal: bool = True, moodboard: str | None = None,
             stylize: int | None = None, raw: bool = True,
             weights: list[float] | None = None) -> dict[str, object]:
     """Plan for this image, not the last image. English text, Chinese version, aspect, stylize 0..1000.
-    personal=true uses ONLY the pinned profile. moodboard: empty=off, 'default'=board 1, or named board.
-    Optional weights [profile, board] require verification. Only submit authorized Relax requests.
+    Mandatory P. Omit moodboard for two runs (default board and no board). Explicit "" or
+    "default" requests only one. Paired submissions queue both IDs. Follow verified web speed.
     Preflight by default. Use edit for actual changes to a source. Reuse the request_id when retrying."""
+    if moodboard is None:
+        item = BatchItem(text=text, request_id=request_id, aspect=aspect, chinese=chinese,
+                         personal=personal, stylize=stylize, raw=raw, weights=weights)
+        if submit:
+            return enqueue([item], True, False)
+        checks = [run_request(**part.model_dump(), submit=False) for part in variants(item)]
+        return dict(items=checks, ready=all(c.get("ready") for c in checks), submitted=False)
     return run_request(text, request_id, aspect, submit, chinese, personal, moodboard,
                        stylize, raw, weights)
 
@@ -160,14 +178,14 @@ def imagine(text: str, request_id: str, aspect: str = "4:5", submit: bool = Fals
 @mcp.tool()
 @locked
 def edit(text: str, request_id: str, sources: list[str], aspect: str,
-         chinese: str = "", submit: bool = False, personal: bool = False, moodboard: str = "",
+         chinese: str = "", submit: bool = False, personal: bool = True, moodboard: str = "",
          stylize: int | None = None, raw: bool = True, weights: list[float] | None = None,
          region: list[float] | None = None, reframe: str = "", upload: bool = False) -> dict[str, object]:
     """Edit 1..4 images in order. Use folder UUID#1..4 or authorized absolute local files.
     Use source aspect unless requested otherwise. Text specifies change and preservation, chinese is its translation.
-    submit=true sends one verified Relax edit. Local files require upload=true for dry runs.
+    submit=true sends one edit with verified speed. Local files require upload=true for dry runs.
     region=[left,top,width,height] in 0..1 or reframe ratio use native editor preview only (no verified Relax).
-    Never substitute a generation for a blocked edit."""
+    The pinned profile is required. Never substitute a generation for a blocked edit."""
     return run_request(text, request_id, aspect, submit, chinese, personal, moodboard,
                        stylize, raw, weights, sources, region, reframe, upload)
 
@@ -181,7 +199,7 @@ def describe(plan, check):
              plan["profile"] or "个人关", plan["board"] or "情绪板关", "风格化 " + value]
     if plan["requested_mix"]:
         parts.append("请求配比 " + " / ".join(f"{v:g}%" for v in plan["requested_mix"]))
-    parts.append("Relax" if "Relax" in readings.get("selected", []) else "速度未核实")
+    parts.append(next((s for s in readings.get("selected", []) if s in ("Fast","Relax")), "速度未核实"))
     return " · ".join(parts)
 
 
@@ -211,7 +229,8 @@ def save_recipe(rec):
             mismatches.append("Stylize mismatch")
         if item.startswith("--ar ") and item.split()[1] != plan["aspect"]:
             mismatches.append("Aspect mismatch")
-        if item.startswith(("--fast", "--turbo")):
+        if item.startswith(("--fast", "--turbo", "--relax")) and (
+                item.startswith("--turbo") or item[2:].capitalize() not in rec["checked"].get("observed", {}).get("selected", [])):
             mismatches.append("Speed mismatch")
     summary = describe(plan, rec["checked"])
     record = dict(request=rec["request"], job=rec["job"], chinese=rec["chinese"],
@@ -343,35 +362,61 @@ class BatchItem(BaseModel):
     chinese: str
     aspect: str = "4:5"
     sources: list[str] | None = None
-    personal: bool = False
-    moodboard: str = ""
+    personal: bool = True
+    moodboard: str | None = None
     stylize: int | None = None
     raw: bool = True
     weights: list[float] | None = None
 
 
+def variants(item):
+    if item.moodboard is not None:
+        return [item]
+    if item.sources is not None:
+        return [item.model_copy(update=dict(moodboard=""))]
+    base.ledger(item.request_id)
+    if item.weights is not None:
+        raise ValueError("Specify one moodboard for relative weights")
+    suffix = "-plain"
+    second = item.request_id + suffix
+    if len(second) > 64:
+        second = item.request_id[:45] + "-" + hashlib.sha256(item.request_id.encode()).hexdigest()[:12] + suffix
+    return [item.model_copy(update=dict(moodboard="default")),
+            item.model_copy(update=dict(request_id=second, moodboard=""))]
+
+
 @mcp.tool()
 @locked
 def batch(items: list[BatchItem], submit: bool = False, upload: bool = False) -> dict[str, object]:
-    """Validate many prompts or edits offline. submit=true queues each for verified Relax.
-    One request_id per item. Local files need upload=true too. Check batch_status by ID."""
+    """Default two runs per new prompt (board and plain). Omit moodboard for both.
+    Edits default to one. P always required. Check both returned IDs with batch_status.
+    Offline validation unless submit=true. Local files need upload=true too."""
+    return enqueue(items, submit, upload)
+
+
+def enqueue(items, submit, upload):
     if not items:
         raise ValueError("Provide at least one item")
     results = []
     for item in items:
-        args = item.model_dump()
         try:
-            rec = run_request(**args, submit=True, prepare_only=True)
-            if rec.get("duplicate"):
-                results.append(rec)
-                continue
-            if submit and not upload and any("file" in src for src in rec["plan"]["sources"]):
-                raise ValueError("Local images require upload=true")
-            if submit:
-                queue.mkdir(exist_ok=True)
-                write_record(queue / (item.request_id + ".json"),
-                             dict(args=args, body=rec["plan"]["body"], digest=rec["digest"], created=time.time_ns()))
-            results.append(dict(request=item.request_id, status="queued" if submit else "validated"))
+            # Validate both before writing either, including prior IDs and profile choices.
+            plans = [(part,run_request(**part.model_dump(), submit=True, prepare_only=True))
+                     for part in variants(item)]
+            for part, rec in plans:
+                if rec.get("duplicate"):
+                    results.append(rec)
+                    continue
+                if submit and not upload and any("file" in src for src in rec["plan"]["sources"]):
+                    raise ValueError("Local images require upload=true")
+                if submit:
+                    queue.mkdir(exist_ok=True)
+                    write_record(queue / (part.request_id + ".json"),
+                                 dict(args=part.model_dump(), body=rec["plan"]["body"], digest=rec["digest"],
+                                      created=time.time_ns()))
+                results.append(dict(request=part.request_id, status="queued" if submit else "validated",
+                                    profile=rec["plan"]["profile"], board=rec["plan"]["board"],
+                                    speed=rec["plan"]["speed"]))
         except (ValueError, OSError) as exc:
             results.append(dict(request=item.request_id, status="invalid", reason=str(exc)))
     if submit and any(r["status"] == "queued" for r in results):
@@ -415,6 +460,14 @@ def dispatch_step():
         else:
             waiting.append((path, json.loads(path.read_text(encoding="utf8"))))
     if not waiting and not active:
+        marker = cfg.state_dir / "last-use"
+        if marker.exists():
+            if time.time() - marker.stat().st_mtime < 45:
+                return True
+            marker.unlink()
+            if not any(r["status"] == "pending" for r in records()):
+                outcome = browser("finish")
+                (cfg.state_dir / "last-cleanup").write_text(str(outcome), encoding="utf8")
         return False
     if active:
         # A disconnected folder can stay on Starting even after MJ has finished.
@@ -454,7 +507,9 @@ def dispatch_step():
         if not base.ledger(path.stem).exists():
             if isinstance(exc, subprocess.TimeoutExpired) or any(message in str(exc) for message in (
                 "Unexpected page", "Existing draft", "Private folder ownership mismatch",
-                "Midjourney control timed out", "Folder changed", "ego lite closed"
+                "Midjourney control timed out", "Folder changed", "ego lite closed",
+                "under user control", "security verification pending", "Missing required personal profile",
+                "Fast time unavailable"
             )):
                 raise
             write_record(base.ledger(path.stem), dict(request=path.stem, digest=item["digest"],
@@ -476,7 +531,7 @@ def worker():
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
             errors += 1
             error.write_text(str(exc)[:500], encoding="utf8")
-            if errors >= 6:
+            if errors >= 6 or "under user control" in str(exc) or "Fast time unavailable" in str(exc):
                 return
             time.sleep(12)
         time.sleep(2)

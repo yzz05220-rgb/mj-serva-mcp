@@ -72,7 +72,7 @@ async function checkInitial() {
      !["Image","Image · Thinking"].includes(s.labels[0]) || s.labels[1]!=="Attachments" ||
      !["Styles",cfg.defaults[0]].includes(s.labels[2]) ||
      !["Personalization",cfg.defaults[1]].includes(s.labels[3]) ||
-     !["Settings","Settings · Relax"].includes(s.labels[4]))throw Error("Existing draft, attachments or changed page defaults. Preserved.");
+     !["Settings","Settings · Relax","Settings · Fast"].includes(s.labels[4]))throw Error("Existing draft, attachments or changed page defaults. Preserved.");
   return s;
 }
 async function restoreInitial(before){
@@ -157,11 +157,18 @@ async function details() {
 }
 async function compose(inspect) {
   const before=await checkInitial(), plan=cfg.plan;
+  if(await p.evaluate(()=>/out of fast (?:gpu )?(?:hours|time)|no fast (?:gpu )?(?:hours|time) (?:left|remaining)|not enough fast (?:gpu )?(?:hours|time)/i.test(
+    [...document.querySelectorAll('[role=alert],[role=status],[role=dialog],form')].map(e=>e.innerText).join("\n"))))
+    throw Error("Fast time unavailable. Queue paused.");
+  if(!cfg.person?.code || !cfg.person.name || plan.profile!==cfg.person.name ||
+     plan.codes[0]!==cfg.person.code || !plan.line.split(" --p ")[1]?.split(" ").some(
+       code=>code.split("::")[0]===cfg.person.code))
+    throw Error("Missing required personal profile. Reconnect the MJ MCP before retrying.");
   const sources=plan.sources;
   let filled=false, attached=false, sent=false;
   try {
     await setBoard(plan.board);
-    await setPerson(!!plan.profile);
+    await setPerson(true);
     let images=[];
     if(sources.length){
       attached=true;
@@ -187,12 +194,16 @@ async function compose(inspect) {
       problems.push("moodboard");
     if(plan.style_reference && !style.startsWith("Styles · "))problems.push("style reference");
     const names=profile.split(" · ").slice(1).filter(x=>!/^stylize /.test(x));
-    if(JSON.stringify(names)!==JSON.stringify(plan.profile?[plan.profile]:[]) ||
-       observed.profiles.some(x=>x!==plan.profile))problems.push("personal profile");
+    if(JSON.stringify(names)!==JSON.stringify([cfg.person.name]) ||
+       JSON.stringify(observed.profiles)!==JSON.stringify([cfg.person.name]))problems.push("personal profile");
     if(observed.stylize!==plan.stylize)problems.push("stylize");
     if(plan.weights)problems.push("moodboard weight cannot be verified");
-    if(!settings.split(" · ").includes("Relax") || !observed.selected.includes("Relax") ||
-       observed.selected.includes("Fast") || /fast|turbo|draft/i.test(settings))problems.push("Relax");
+    const speeds=observed.selected.filter(v=>["Fast","Relax","Turbo"].includes(v));
+    if(speeds.length!==1 || !["Fast","Relax"].includes(speeds[0]) ||
+       (plan.speed!=="Web" && speeds[0]!==plan.speed) ||
+       /turbo|draft/i.test(settings) || settings.includes(speeds[0]==="Fast"?"Relax":"Fast"))
+      problems.push("speed not verified");
+    observed.speed=speeds.length===1?speeds[0]:null;
     if(!observed.selected.includes(plan.raw?"Raw":"Standard"))problems.push("Raw/Standard");
     if(plan.version && observed.model!==plan.version)problems.push("version");
     const checked={options:s.labels,observed,images,problems};

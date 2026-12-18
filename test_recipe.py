@@ -13,13 +13,18 @@ class RecipeTest(unittest.TestCase):
 
     def test_no_inheritance(self):
         plain = self.plan()
-        self.assertFalse(plain["profile"] or plain["board"] or plain["codes"])
-        self.assertNotIn("--p ", plain["line"])
+        self.assertEqual(plain["profile"], "Pinned")
+        self.assertFalse(plain["board"])
+        self.assertIn("--p user01", plain["line"])
         self.assertNotIn("--raw", self.plan(raw=False)["line"])
 
-    def test_person_and_board_are_independent(self):
+    def test_required_person_and_optional_board(self):
         self.assertEqual(self.plan(personal=True)["codes"], ["user01"])
-        self.assertEqual(self.plan(moodboard="default")["codes"], ["board01"])
+        self.assertEqual(self.plan(moodboard="default")["codes"], ["user01", "board01"])
+        self.assertEqual(self.plan("White ceramic vase --p board01")["codes"], ["user01", "board01"])
+        self.assertEqual(self.plan(editing=True, personal=False)["codes"], ["user01"])
+        with self.assertRaises(ValueError):
+            self.plan(settings={})
         self.assertEqual(self.plan(personal=True, moodboard="default")["codes"], ["user01", "board01"])
         self.assertEqual(self.plan(moodboard="Board 2")["board"], "Board 2")
 
@@ -62,6 +67,10 @@ class RecipeTest(unittest.TestCase):
                 recipe.geometry(*inputs)
 
     def test_stylize_and_flags(self):
+        web = dict(windows_speed="Web", windows_personal={"name":"Pinned","code":"user01"})
+        self.assertNotIn("--relax", self.plan(settings=web)["line"])
+        self.assertIn("--relax", self.plan("Blue teapot --relax",settings=web)["line"])
+        self.assertIn("--p user01", self.plan(settings=web, raw=False)["line"])
         self.assertIn("--s 0",self.plan(stylize=0)["line"])
         with self.assertRaises(ValueError):
             self.plan("White ceramic cup --s 200",stylize=20)

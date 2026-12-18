@@ -1,5 +1,9 @@
 // Windows launcher prepends a JSON-encoded cfg object on stdin.
-const task = await taskSpace("MJ Serva Windows"), p = task.page("p1");
+const spaceName = "MJ Serva Windows";
+const existing = (await listTaskSpaces()).find(s=>s.name===spaceName);
+if(existing && (existing.ownership!=="agent" || existing.createdBy!=="agent"))
+  throw Error("MJ Serva Windows is under user control. Preserved.");
+const task = await taskSpace(spaceName), p = task.page("p1");
 const wait = ms => p.waitForTimeout(ms);
 async function until(fn) {
   for (let i=0;i<40;i++) {
@@ -20,6 +24,8 @@ async function run() {
     if(await p.evaluate(()=>!!document.querySelector('[role=dialog]')))throw Error("Folder dialog open");
     await p.goto(cfg.url,{timeout:30000});
   }
+  if(await p.evaluate(()=>/正在进行安全验证|Performing security verification|Verify you are human/i.test(document.body.innerText)))
+    throw Error("Midjourney security verification pending. Preserved.");
   await until(()=>p.evaluate(()=>document.querySelector('textarea[aria-label=Prompt]') != null));
   await until(()=>p.evaluate(owner=>{
     const buttons=[...document.querySelectorAll("button")].filter(b=>b.innerText==="Share");

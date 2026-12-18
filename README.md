@@ -8,20 +8,24 @@ Windows 使用 `windows_server.py`。下方原版说明中的 AppleScript、Safa
 2. 运行 `py -3.12 -m venv .venv` 和 `.venv\Scripts\python.exe -m pip install mcp==1.30.0`。
 3. 将 config.example.json 复制为 config.json，填写 folder_id、folder_name、owner。Windows 使用 Ego 默认档案，不读取 Chrome 登录凭据。默认只接受空风格和空个性化设置。需要保留既有配置时，把 status 返回的 Styles 和 Personalization 两个完整标签按顺序写入 windows_defaults 数组。配置文件中的 windows_personal 和 windows_board 分别包含 name 和 code 字段，指定唯一允许的个人配置及默认情绪板。网页闲置时的设置只用于防止覆盖草稿和恢复界面，不决定新图的参数。
 4. 在 T3 Code 中添加本地 stdio 服务 mj_serva，命令用虚拟环境 python.exe 绝对路径，参数依次为 `-X`、`utf8`、windows_server.py 绝对路径。可用 MJ_EGO 指定 ego-browser.exe 位置。
-5. 调用 status 检查目录和草稿。imagine 和 edit 默认只试填。填写英文 text、中文 chinese 和独立的 request_id，加 submit=true 可提交一次已核对的 Relax 任务。用 poll 查询，完成后用 download 下载，index 为 1 至 4，0 表示全部。原图保存在 downloads 下按任务编号分组。只识别当前文件夹可见的任务。请保留 MJ Serva Windows 专用标签页，不要在其中编辑草稿或切换目录。
+5. 调用 status 检查目录和草稿。imagine 和 edit 默认只试填。填写英文 text、中文 chinese 和独立的 request_id，加 submit=true 可按下方规则提交。用 poll 查询，完成后用 download 下载，index 为 1 至 4，0 表示全部。原图保存在 downloads 下按任务编号分组。只识别当前文件夹可见的任务。注册下方按需任务后，正常操作结束、无排队或待确认请求且空闲 45 秒时，程序检查并关闭自己创建的 MJ 专页。保留用户接管、草稿、其他页面和浏览器进程。
 6. 若中断，先用原编号查询。确认没有提交后才可调用 release_pending，另用新编号重试。Windows 版不提供 macOS 的 restore。离线测试命令为 `.venv\Scripts\python.exe -X utf8 -m unittest`。
 
 ### Windows 批量任务
 
+普通生图默认两组。imagine 和 batch 的新图省略 moodboard 即可，第一组保留原编号并使用默认情绪板，第二组编号加 -plain 且不带板。按返回的两个编号分别查询取图。明确只要一组时传 "default" 或空串。改图默认一次。所有版本都带指定个人配置。默认两组共使用两次生成额度。
+
+本机 config.json 中 windows_speed 设为 Web 时跟随本机网页的 Fast 或 Relax，提交前读取实际选中项。未配置的安装仍使用 Relax。检测到 Fast 用量不足提示会暂停，不操作购买。切换慢速后可用 batch_status 的 resume=true 继续未发的任务。
+
 每台电脑各自登录 Ego，执行一次 `.\install-worker.ps1` 注册当前桌面的按需任务。空闲时退出。专用标签页在新标签状态时会自动打开目录，并切换为列表视图核对完整提示词。碰到其他网址、已有草稿或无法确认登录的情况会停止。保持桌面登录和联网，提交后可以切到其他窗口。
 
-多条用 `batch(items, submit=true)`。每条填写独立的 request_id、text、chinese、aspect 和所需参数。十几张分别修改的图分成十几条，各自填写 sources，单条仍为 1 到 4 张底图。上传本地文件另传 upload=true。默认只做离线校验。queued 表示已存入本机队列，逐条核验 Relax 后发送。工具会限制同时跟踪的活跃任务数，实际速度取决于 MJ。
+多条用 `batch(items, submit=true)`。每条填写独立的 request_id、text、chinese、aspect 和所需参数。十几张分别修改的图分成十几条，各自填写 sources，单条仍为 1 到 4 张底图。上传本地文件另传 upload=true。默认只做离线校验。queued 表示已存入本机队列，逐条核验速度后发送。工具会限制同时跟踪的活跃任务数，实际速度取决于 MJ。
 
 用 `batch_status(request_ids)` 看进度，桌面中断后在原机传 resume=true 唤醒。pending 表示已记录待核对，不能重复提交。rejected 表示平台审核未放行，failed 和 invalid 的具体原因见 reason。长时间未确认的任务保留原编号，用 poll 复查。complete 后用 poll(save=true) 取图。两机共用 MJ 目录，各自保存队列和原图，避免在另一台重复提交同一批。
 
 ### 逐图选择与编辑
 
-- 每张图独立选择 aspect、raw、stylize、personal 和 moodboard。个人配置开关只作用于本机指定的配置。情绪板空字符串为关闭，default 选择指定的默认板，也可传精确板名。风格化百分比由网页回读。weights 按个人、情绪板的顺序表示请求配比，如果网页不能证实两项权重，工具保留预检并停止提交。
+- 每张图独立选择 aspect、raw、stylize 和 moodboard。生图、编辑及批量必须带 windows_personal 配置，旧客户端的 personal=false 也会带 P。情绪板空字符串为关闭，default 选择指定的默认板，也可传精确板名。风格化百分比由网页回读。weights 按个人、情绪板的顺序表示请求配比，如果网页不能证实两项权重，工具保留预检并停止提交。
 - edit 的 sources 接受 1 至 4 个来源，按顺序传入目录内可见的任务 UUID 加 #1 至 #4，或已获准上传的本机图片绝对路径。底图放第一位，aspect 传原图或要求的比例。对本机文件试填会上传，须显式传 upload=true。region 接收相对坐标组成的左、上、宽、高。reframe 接受网页提供的比例，例如 1:1。这两个操作在原生编辑器中预检后撤销，独立编辑框尚无 Relax 回读。新版网页没有图层入口。
 - 调用 poll 时会把 parameters.json 写入任务的原图目录。摘要、双语提示词、来源、指定配置、实际网页设置、结果参数和不一致项分别记录。网页显示的 V9 是任务版本，官方说明 V9 图片编辑使用 V8.2 Edit Model。
 

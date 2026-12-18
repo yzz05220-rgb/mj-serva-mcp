@@ -17,6 +17,9 @@ def prepare(text, aspect, *, personal, moodboard, stylize, raw, weights, setting
         raise ValueError("Put one plain --no list last")
     parsed = base.parse_prompt(body, aspect)
     line = parsed["line"]
+    speed = "Relax" if "relax" in parsed["used"] else settings.get("windows_speed", "Relax")
+    if speed not in ("Relax", "Web"):
+        raise ValueError("Expected windows_speed Web or Relax")
     person, default = settings.get("windows_personal", {}), settings.get("windows_board", {})
     board = default.get("name") if moodboard == "default" else moodboard.strip()
     if moodboard and (not board or len(board) > 100 or "\n" in board):
@@ -24,13 +27,12 @@ def prepare(text, aspect, *, personal, moodboard, stylize, raw, weights, setting
     if "profile" in parsed["used"]:
         match = re.search(r" --(?:p|profile) (.+?)(?= --)", line)
         codes = match[1].split()
-        if personal or moodboard or weights:
+        if moodboard or weights:
             raise ValueError("Use structured choices or --p, not both")
         chosen = [code.split("::")[0] for code in codes]
         allowed = [person.get("code"), default.get("code")]
         if len(set(chosen)) != len(chosen) or any(code not in allowed for code in chosen):
             raise ValueError("Only the pinned profile and known default board can use raw codes")
-        personal = allowed[0] in chosen
         board = default["name"] if allowed[1] in chosen else ""
         if any("::" in code for code in codes):
             if len(codes) != 2:
@@ -38,10 +40,11 @@ def prepare(text, aspect, *, personal, moodboard, stylize, raw, weights, setting
             by_code = {v.split("::")[0]:float(v.partition("::")[2] or 1) for v in codes}
             weights = [by_code[k] for k in allowed]
         line = line[:match.start()] + line[match.end():]
-    if personal and not (person.get("name") and person.get("code")):
+    # The legacy personal switch cannot override the owner's required profile.
+    if not (person.get("name") and re.fullmatch(r"[A-Za-z0-9]+", person.get("code") or "")):
         raise ValueError("Configure a pinned personal profile first")
     if weights is not None:
-        if not personal or not board or board != default.get("name") or len(weights) != 2 or not all(
+        if not board or board != default.get("name") or len(weights) != 2 or not all(
             math.isfinite(x) and 0.1 <= x <= 10 for x in weights
         ):
             raise ValueError("Use two relative weights within 0.1..10 for the pinned profile and default moodboard")
@@ -58,15 +61,15 @@ def prepare(text, aspect, *, personal, moodboard, stylize, raw, weights, setting
         if "raw" in parsed["used"]:
             raise ValueError("Raw conflicts with raw=false")
         line = line.replace(" --raw ", " ")
+    if speed == "Web":
+        line = line.replace(" --relax", "")
     if "sref" in parsed["used"] and board:
         raise ValueError("Use a style reference or moodboard separately so its selection can be verified")
     if editing and ("sref" in parsed["used"] or "v" in parsed["used"]):
         raise ValueError("Let the edit model choose its version and use edit references")
     if negative:
         line += " --no " + negative[0]
-    codes = []
-    if personal:
-        codes.append(person["code"])
+    codes = [person["code"]]
     if board and board == default.get("name") and default.get("code"):
         codes.append(default["code"])
     if codes:
@@ -76,8 +79,8 @@ def prepare(text, aspect, *, personal, moodboard, stylize, raw, weights, setting
         raise ValueError("Prompt with parameters is too long")
     version = re.search(r" --v ([\d.]+)", line)
     return dict(line=line, body=parsed["body"], aspect=parsed["aspect"], raw=raw,
-                version=version[1] if version else None, speed="Relax",
-                stylize=stylize, profile=person["name"] if personal else "", board=board,
+                version=version[1] if version else None, speed=speed,
+                stylize=stylize, profile=person["name"], board=board,
                 codes=codes, weights=weights, style_reference="sref" in parsed["used"],
                 requested_mix=[round(v * 100 / sum(weights), 2) for v in weights] if weights else None)
 

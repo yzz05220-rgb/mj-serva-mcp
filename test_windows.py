@@ -21,6 +21,7 @@ class WindowsTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, MJ_CONFIG_FILE=str(self.root / "config.json")))
         import windows_server as win
         self.win = win
+        self.enterContext(patch.object(win, "settings", {"windows_personal": {"name":"Pinned","code":"user01"}}))
         self.enterContext(patch.object(win, "cfg", cfg))
         self.enterContext(patch.object(win, "queue", self.root / "queue"))
         self.wake = self.enterContext(patch.object(win, "wake"))
@@ -31,9 +32,58 @@ class WindowsTests(unittest.TestCase):
         self.path.write_text(json.dumps(dict(request="abc", status="pending",
                                              previous=["old"], prefix="ceramic cup")))
 
+    def test_idle_cleanup_waits_and_does_not_interrupt_pending(self):
+        marker = self.root / "last-use"
+        marker.touch()
+        self.assertTrue(self.win.dispatch_step())
+        self.browser.assert_not_called()
+        os.utime(marker, (0,0))
+        self.assertFalse(self.win.dispatch_step())
+        self.browser.assert_called_once_with("finish")
+        self.pending()
+        marker.touch()
+        os.utime(marker, (0,0))
+        self.assertFalse(self.win.dispatch_step())
+        self.browser.assert_called_once_with("finish")
+
+    def test_profile_required_even_for_old_clients(self):
+        self.browser.return_value = dict(submitted=False)
+        for legacy in (False,True):
+            result = self.win.imagine("A white jug", "jug", personal=legacy, moodboard="")
+            self.assertEqual(result["plan"]["codes"], ["user01"])
+        with patch.object(self.win, "settings", {}), self.assertRaises(ValueError):
+            self.win.imagine("A white jug", "jug", personal=False)
+        self.assertEqual(self.browser.call_count,2)
+
+    def test_default_pair_and_one_edit(self):
+        w = self.win
+        w.settings.update(windows_board={"name":"Board 1","code":"board01"},windows_speed="Web")
+        params = dict(text="A blue ceramic cup on linen",request_id="pair",chinese="杯子",stylize=90,submit=True)
+        response = w.imagine(**params)
+        self.assertEqual([r["request"] for r in response["items"]], ["pair","pair-plain"])
+        self.assertEqual([r["board"] for r in response["items"]], ["Board 1",""])
+        self.assertEqual([r["speed"] for r in response["items"]], ["Web","Web"])
+        self.assertTrue(all(r.get("duplicate") for r in w.imagine(**params)["items"]))
+        self.assertEqual(len(list(w.queue.glob("*.json"))),2)
+        self.browser.assert_not_called()
+        rows = w.batch([w.BatchItem(text=params["text"],request_id=f"img{i}",chinese="杯子")
+                        for i in range(16)])["items"]
+        self.assertEqual(len(rows),32)
+        self.assertTrue(all(r["profile"]=="Pinned" and r["status"]=="validated" for r in rows))
+        self.assertEqual(sum(bool(r["board"]) for r in rows),16)
+        self.browser.side_effect = RuntimeError("Fast time unavailable. Queue paused.")
+        with self.assertRaisesRegex(RuntimeError, "Fast time unavailable"):
+            w.dispatch_step()
+        self.assertEqual(len(list(w.queue.glob("*.json"))),2)
+        self.assertFalse((self.root / "pair.json").exists())
+        self.assertEqual(len(w.variants(w.BatchItem(text=params["text"],request_id="edit",chinese="杯子",
+                        sources=["11111111-2222-4333-8444-555555555555#1"]))),1)
+
     def test_block_fast_and_unknown_download(self):
         with self.assertRaises(ValueError):
-            self.win.imagine("A ceramic cup --fast", "abc", submit=True)
+            self.win.imagine("A ceramic cup --fast", "abc", submit=True, moodboard="")
+        result = self.win.imagine("A ceramic cup --fast", "paired", submit=True, chinese="陶瓷杯")
+        self.assertEqual(result["items"][0]["status"], "invalid")
         with self.assertRaises(ValueError):
             self.win.download("11111111-2222-4333-8444-555555555555")
         self.browser.assert_not_called()
@@ -41,14 +91,14 @@ class WindowsTests(unittest.TestCase):
     def test_pending_does_not_block_distinct_submission(self):
         self.pending()
         self.browser.return_value = dict(submitted=True)
-        self.win.imagine("A ceramic cup", "second", chinese="瓷杯", submit=True)
+        self.win.imagine("A ceramic cup", "second", moodboard="", chinese="瓷杯", submit=True)
         self.browser.assert_called_once()
 
     def test_sixteen_items_resume_rejection_and_same_prefix(self):
         w = self.win
         photo = self.root / "source.png"
         photo.write_bytes(b"mock photo")
-        items = [w.BatchItem(request_id=f"job{i}", text="A long view of the wide meadow " * 4 + str(i),
+        items = [w.BatchItem(request_id=f"job{i}", moodboard="", text="A long view of the wide meadow " * 4 + str(i),
                              sources=[str(photo)] if i % 2 else None, chinese="草地") for i in range(16)]
         self.assertEqual(len(w.batch(items)["items"]), 16)
         self.browser.assert_not_called()
@@ -62,6 +112,7 @@ class WindowsTests(unittest.TestCase):
             if mode == "status":
                 return dict(jobs={k:dict(v,images=list(range(4))) for k,v in jobs.items()})
             rec = kw["record"]
+            self.assertEqual(rec["plan"]["codes"], ["user01"])
             sent.append(rec["request"])
             if rec["request"] == "job4":
                 raise RuntimeError("Failed preflight")
@@ -155,7 +206,7 @@ class WindowsTests(unittest.TestCase):
 
     def test_actual_parameters_and_display_percent(self):
         self.browser.return_value = dict(submitted=False)
-        self.win.imagine("A ceramic teapot", "qa", stylize=230, chinese="陶瓷茶壶")
+        self.win.imagine("A ceramic teapot", "qa", moodboard="", stylize=230, chinese="陶瓷茶壶")
         record = self.browser.call_args.kwargs["record"]
         record.update(job="123", actual=["--raw", "--stylize 100", "--profile other"],
                       checked={"observed": {"stylize_percent": "57%", "selected": ["Relax"]}})
