@@ -104,7 +104,9 @@ class WindowsTests(unittest.TestCase):
         self.browser.assert_not_called()
         self.wake.assert_not_called()
         self.assertEqual(w.batch(items[1:2], submit=True)["items"][0]["status"], "invalid")
-        self.assertTrue(all(r["status"]=="queued" for r in w.batch(items, True, True)["items"]))
+        with patch.object(w.time, "time_ns", return_value=100):
+            for group in (items[:9], items[9:]):
+                self.assertTrue(all(r["status"]=="queued" for r in w.batch(group, True, True)["items"]))
         self.assertTrue(all(r["duplicate"] for r in w.batch(items, True, True)["items"]))
         sent = []
         jobs = {}

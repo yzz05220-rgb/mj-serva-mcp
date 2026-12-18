@@ -397,6 +397,11 @@ def batch(items: list[BatchItem], submit: bool = False, upload: bool = False) ->
 def enqueue(items, submit, upload):
     if not items:
         raise ValueError("Provide at least one item")
+    # A Windows clock tick can cover multiple writes. Allocate order under session.lock.
+    order = time.time_ns()
+    if submit:
+        for path in queue.glob("*.json"):
+            order = max(order, json.loads(path.read_text(encoding="utf8"))["created"] + 1)
     results = []
     for item in items:
         try:
@@ -413,7 +418,8 @@ def enqueue(items, submit, upload):
                     queue.mkdir(exist_ok=True)
                     write_record(queue / (part.request_id + ".json"),
                                  dict(args=part.model_dump(), body=rec["plan"]["body"], digest=rec["digest"],
-                                      created=time.time_ns()))
+                                      created=order))
+                    order += 1
                 results.append(dict(request=part.request_id, status="queued" if submit else "validated",
                                     profile=rec["plan"]["profile"], board=rec["plan"]["board"],
                                     speed=rec["plan"]["speed"]))
