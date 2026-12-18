@@ -97,6 +97,7 @@ class WindowsTests(unittest.TestCase):
         state = dict(jobs={},rejected=["ceramic cup","ceramic cup with sugar"])
         w.reconcile(rec,state)
         self.assertEqual(rec["status"],"pending")
+
         state["jobs"]["cup"] = dict(prefix="ceramic cup",images=[])
         w.reconcile(rec,state)
         self.assertEqual(rec["job"],"cup")
@@ -104,6 +105,33 @@ class WindowsTests(unittest.TestCase):
         w.reconcile(rec,state)
         self.assertEqual(rec["status"],"pending")
 
+    def test_same_edit_on_sixteen_photos_waits_for_job_ids(self):
+        w = self.win
+        items = []
+        for i in range(16):
+            photo = self.root / f"{i}.png"
+            photo.write_bytes(bytes([i]))
+            items.append(w.BatchItem(request_id=f"edit{i}", text="Keep the pose and change the background",
+                                     chinese="只换背景", sources=[str(photo)]))
+        w.batch(items, submit=True, upload=True)
+        jobs, sent = {}, []
+        def simulate(mode, **kw):
+            if mode == "status":
+                return dict(jobs=jobs)
+            rec = kw["record"]
+            sent.append(rec["request"])
+            rec.update(previous=list(jobs), checked={})
+            w.write_record(Path(kw["ledger"]), rec)
+            return dict(submitted=True)
+        self.browser.side_effect = simulate
+        for i in range(16):
+            w.dispatch_step()
+            w.dispatch_step()
+            self.assertEqual(len(sent), i+1)
+            jobs[f"card{i}"] = dict(prefix=items[i].text, images=list(range(4)))
+        w.dispatch_step()
+        self.assertFalse(w.dispatch_step())
+        self.assertEqual([r["job"] for r in w.batch_status(sent)["items"]],list(jobs))
     def test_ignore_old_and_partial(self):
         self.pending()
         card = dict(prefix="ceramic cup", images=[0,1,2,3])

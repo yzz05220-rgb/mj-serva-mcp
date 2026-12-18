@@ -370,7 +370,7 @@ def batch(items: list[BatchItem], submit: bool = False, upload: bool = False) ->
             if submit:
                 queue.mkdir(exist_ok=True)
                 write_record(queue / (item.request_id + ".json"),
-                             dict(args=args, digest=rec["digest"], created=time.time_ns()))
+                             dict(args=args, body=rec["plan"]["body"], digest=rec["digest"], created=time.time_ns()))
             results.append(dict(request=item.request_id, status="queued" if submit else "validated"))
         except (ValueError, OSError) as exc:
             results.append(dict(request=item.request_id, status="invalid", reason=str(exc)))
@@ -431,6 +431,10 @@ def dispatch_step():
                 r["reason"] = str(exc)
                 write_record(base.ledger(r["request"]), r)
         pending = [r for r in active if r["status"] == "pending"]
+        # Identical instructions on different source photos are common. Wait for
+        # the previous card's ID so its result cannot be assigned to another photo.
+        unbound = {r["plan"]["body"] for r in pending if not r.get("job")}
+        waiting = [(p, item) for p, item in waiting if item.get("body") not in unbound]
         if not waiting or sum(bool(r.get("job")) or time.time()-r["created"] < 120 for r in pending) >= 3:
             # Older cards may no longer be mounted. Rotate lookups across pending jobs.
             missing = [r for r in pending if r.get("job") and r["job"] not in snapshot["jobs"]]
@@ -448,6 +452,11 @@ def dispatch_step():
     except Exception as exc:
         # A ledger created before the click takes precedence even after a browser timeout.
         if not base.ledger(path.stem).exists():
+            if isinstance(exc, subprocess.TimeoutExpired) or any(message in str(exc) for message in (
+                "Unexpected page", "Existing draft", "Private folder ownership mismatch",
+                "Midjourney control timed out", "Folder changed", "ego lite closed"
+            )):
+                raise
             write_record(base.ledger(path.stem), dict(request=path.stem, digest=item["digest"],
                          status="failed", reason=str(exc)[:500]))
     return True
